@@ -75,8 +75,11 @@ function syncTankSize() {
 // ── STATE ──────────────────────────────────────────────────────
 let state = {
   connected:       false,
+  connMode:        null,      // 'ble' | 'wifi'
   device:          null,
   characteristic:  null,
+  ws:              null,      // WebSocket instance (WiFi mode)
+  wsReconnTimer:   null,
   ethanol:         null,     // raw E%
   ethanolCorr:     null,     // temp-corrected E%
   tempF:           null,
@@ -113,16 +116,22 @@ window.addEventListener('DOMContentLoaded', () => {
   renderFillLog();
   startClock();
   startRenderLoop();
-  if (!navigator.bluetooth) showBleWarning();
+  // Auto-connect via WebSocket if on Safari/iOS (no Web Bluetooth)
+  // or if served directly from ESP32
+  if (!navigator.bluetooth || location.hostname === '192.168.4.1') {
+    showBleWarning();
+    setTimeout(() => connectWifi(), 800);
+  }
   registerPWA();
   // Nav section switching
   showSection('dash', document.querySelector('.nav-links a.active'));
 });
 
 function showBleWarning() {
+  // Safari/iOS - show WiFi instructions but don't block
   const b = document.createElement('div');
   b.className = 'demo-banner';
-  b.innerHTML = '⚠ WEB BLUETOOTH NOT AVAILABLE — use Chrome or Edge on Windows / Mac / Android';
+  b.innerHTML = 'iPhone detected - connect to <b>LGND-ECA</b> WiFi then tap <b>CONNECT SENSOR</b>';
   document.body.insertBefore(b, document.body.firstChild);
 }
 
@@ -216,9 +225,96 @@ function startClock() {
 }
 
 // ── BLUETOOTH ─────────────────────────────────────────────────
+// ── UNIFIED CONNECT ───────────────────────────────────────────
+// On 192.168.4.1 (ESP32 WiFi AP) → WebSocket mode automatically.
+// Anywhere else → BLE mode (Chrome/Android).
+function isWifiMode() {
+  // WiFi mode if:
+  // 1. Served directly from ESP32 (192.168.4.1), OR
+  // 2. Safari/iOS which has no Web Bluetooth support
+  if (location.hostname === '192.168.4.1') return true;
+  if (!navigator.bluetooth) return true;
+  return false;
+}
+
 async function toggleBluetooth() {
-  if (state.connected) { disconnectBluetooth(); return; }
-  await connectBluetooth();
+  if (state.connected) {
+    if (state.connMode === 'wifi') disconnectWifi();
+    else disconnectBluetooth();
+    return;
+  }
+  if (isWifiMode()) connectWifi();
+  else await connectBluetooth();
+}
+
+// ── WIFI / WEBSOCKET ──────────────────────────────────────────
+function connectWifi() {
+  setBtState('connecting');
+  // Always connect to ESP32 at its fixed AP IP
+  const wsHost = location.hostname === '192.168.4.1' ? location.hostname : '192.168.4.1';
+  const wsUrl = 'ws://' + wsHost + ':81';
+  showToast('Connecting via WiFi…', 'warn');
+
+  state.ws = new WebSocket(wsUrl);
+
+  state.ws.onopen = () => {
+    state.connected = true;
+    state.connMode  = 'wifi';
+    state.sessionStart = state.sessionStart || Date.now();
+    state.sampleCount  = 0;
+    state.partialBuf   = '';
+    setBtState('connected', 'WiFi');
+    showToast('⚡ LGND ECA linked via WiFi', 'ok');
+  };
+
+  state.ws.onmessage = event => {
+    state.partialBuf += event.data;
+    const lines = state.partialBuf.split(/[\r\n]+/);
+    state.partialBuf = lines.pop();
+    for (const line of lines) {
+      const t = line.trim();
+      if (t) parseLine(t);
+    }
+  };
+
+  state.ws.onclose = () => {
+    if (!state.connected) return; // already handled
+    state.connected = false;
+    state.connMode  = null;
+    setBtState('disconnected');
+    document.getElementById('gauge-status').textContent = 'sensor offline';
+    document.getElementById('signal-status').textContent = 'Signal lost';
+    showToast('WiFi signal lost — reconnecting…', 'warn');
+    // Reconnect loop
+    clearTimeout(state.wsReconnTimer);
+    let attempt = 0;
+    const tryReconn = () => {
+      if (state.connected) return;
+      attempt++;
+      if (attempt > 8) { showToast('Could not reconnect. Tap to retry.', 'err'); return; }
+      state.wsReconnTimer = setTimeout(() => {
+        connectWifi();
+        // If still not connected after 3s, try again
+        setTimeout(() => { if (!state.connected) tryReconn(); }, 3000);
+      }, Math.min(1000 * attempt, 5000));
+    };
+    tryReconn();
+  };
+
+  state.ws.onerror = () => {
+    showToast('WebSocket error — check sensor power', 'err');
+  };
+}
+
+function disconnectWifi() {
+  clearTimeout(state.wsReconnTimer);
+  state.autoReconnect = false;
+  if (state.ws) { state.ws.onclose = null; state.ws.close(); state.ws = null; }
+  state.connected = false;
+  state.connMode  = null;
+  setBtState('disconnected');
+  showToast('Disconnected.', 'warn');
+  state.autoReconnect = true;
 }
 
 async function connectBluetooth() {
@@ -287,11 +383,12 @@ async function doConnect() {
 
 function onConnected() {
   state.connected    = true;
+  state.connMode     = 'ble';
   state.sessionStart = state.sessionStart || Date.now();
   state.sampleCount  = 0;
   state.partialBuf   = '';
-  setBtState('connected');
-  showToast(`Linked: ${state.device.name || 'LGND ECA'}`, 'ok');
+  setBtState('connected', 'BLE');
+  showToast(`⚡ ${state.device.name || 'LGND ECA'} linked via BLE`, 'ok');
 }
 
 async function onDisconnected() {
@@ -850,13 +947,23 @@ function exitTrackMode() {
 }
 
 // ── BT UI ─────────────────────────────────────────────────────
-function setBtState(s) {
-  const btn = document.getElementById('bt-btn');
-  const lbl = document.getElementById('bt-label');
+function setBtState(s, mode) {
+  const btn  = document.getElementById('bt-btn');
+  const lbl  = document.getElementById('bt-label');
+  const mBdg = document.getElementById('conn-mode-badge');
   btn.className = 'bt-btn ' + s;
-  if (s === 'connected')    lbl.textContent = 'SENSOR LINKED';
-  if (s === 'disconnected') lbl.textContent = 'CONNECT SENSOR';
-  if (s === 'connecting')   lbl.textContent = 'CONNECTING…';
+  if (s === 'connected') {
+    lbl.textContent = 'SENSOR LINKED';
+    if (mBdg) { mBdg.textContent = mode || ''; mBdg.className = 'conn-badge conn-' + (mode||'').toLowerCase(); mBdg.style.display = 'inline'; }
+  }
+  if (s === 'disconnected') {
+    lbl.textContent = !navigator.bluetooth ? 'CONNECT VIA WIFI' : 'CONNECT SENSOR';
+    if (mBdg) mBdg.style.display = 'none';
+  }
+  if (s === 'connecting') {
+    lbl.textContent = 'CONNECTING…';
+    if (mBdg) mBdg.style.display = 'none';
+  }
 }
 
 // ── TOAST ─────────────────────────────────────────────────────
